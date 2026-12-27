@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'app.secondspace'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.secondspace'
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+}
