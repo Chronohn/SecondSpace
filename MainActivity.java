@@ -6,11 +6,16 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Process;
+import android.os.UserHandle;
+import android.os.UserManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -41,11 +46,26 @@ public class MainActivity extends Activity {
             return;
         }
 
-        help.setText("1. Create the work profile (once).\n2. Tap an app to copy it there.");
+        help.setText("1. Create the work profile (once).\n2. Tap an app to copy it there. Tap it again to open the copy.");
         Button create = new Button(this);
         create.setText("Create work profile");
         create.setOnClickListener(v -> createProfile(dpm));
         root.addView(create);
+
+        Button open = new Button(this);
+        open.setText("Open work copy / check status");
+        open.setOnClickListener(v -> {
+            UserHandle work = workProfile();
+            if (work == null) {
+                toast("No work profile found. Tap Create work profile.");
+            } else if (getSystemService(UserManager.class).isQuietModeEnabled(work)) {
+                toast("Work profile is off. Turning it on...");
+                getSystemService(UserManager.class).requestQuietModeEnabled(false, work);
+            } else if (!openInProfile(getPackageName(), work)) {
+                toast("Work profile exists, but Second Space is not inside it.");
+            }
+        });
+        root.addView(open);
 
         PackageManager pm = getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
@@ -58,8 +78,33 @@ public class MainActivity extends Activity {
         List<String> names = new ArrayList<>(apps.keySet());
         ListView list = new ListView(this);
         list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
-        list.setOnItemClickListener((p, v, position, id) -> sendToProfile(apps.get(names.get(position))));
+        list.setOnItemClickListener((p, v, position, id) -> {
+            ApplicationInfo info = apps.get(names.get(position));
+            UserHandle work = workProfile();
+            if (work == null || !openInProfile(info.packageName, work)) sendToProfile(info);
+        });
         root.addView(list);
+    }
+
+    private UserHandle workProfile() {
+        for (UserHandle user : getSystemService(UserManager.class).getUserProfiles()) {
+            if (!user.equals(Process.myUserHandle())) return user;
+        }
+        return null;
+    }
+
+    /** Starts an app in the work profile, for launchers that hide work apps. */
+    private boolean openInProfile(String pkg, UserHandle work) {
+        try {
+            LauncherApps launcherApps = getSystemService(LauncherApps.class);
+            List<LauncherActivityInfo> activities = launcherApps.getActivityList(pkg, work);
+            if (activities.isEmpty()) return false;
+            launcherApps.startMainActivity(activities.get(0).getComponentName(), work, null, null);
+            return true;
+        } catch (RuntimeException e) {
+            toast("Could not open it: " + e.getMessage());
+            return true;
+        }
     }
 
     private void createProfile(DevicePolicyManager dpm) {
@@ -70,7 +115,7 @@ public class MainActivity extends Activity {
         Intent intent = new Intent(DevicePolicyManager.ACTION_PROVISION_MANAGED_PROFILE);
         intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME,
                 new ComponentName(this, AdminReceiver.class));
-                intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_SKIP_ENCRYPTION, true);
+        intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_SKIP_ENCRYPTION, true);
         startActivityForResult(intent, 1);
     }
 
