@@ -1,33 +1,33 @@
 package app.secondspace;
 
 import android.app.Activity;
-import android.app.admin.DevicePolicyManager;
-import android.content.ActivityNotFoundException;
-import android.content.ClipData;
-import android.content.ComponentName;
+import android.app.AlertDialog;
 import android.content.Intent;
-import android.content.pm.LauncherActivityInfo;
-import android.content.pm.LauncherApps;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
-import android.os.UserHandle;
-import android.os.UserManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
-import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+/** Root version: keeps a second copy of an app in an Android profile using su. */
 public class MainActivity extends Activity {
+    private TextView status;
+    private boolean busy;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -35,37 +35,25 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setFitsSystemWindows(true);
         root.setPadding(32, 32, 32, 32);
-        TextView help = new TextView(this);
-        root.addView(help);
+        status = new TextView(this);
+        status.setTextIsSelectable(true);
+        root.addView(status);
         setContentView(root);
 
-        DevicePolicyManager dpm = getSystemService(DevicePolicyManager.class);
-        if (dpm.isProfileOwnerApp(getPackageName())) {
-            AdminReceiver.setUpProfile(this);
-            help.setText("Work profile is ready. Open Second Space from your personal apps to add an app.");
+        if (Process.myUid() / 100000 != 0) {
+            status.setText("Use the normal Second Space app, not this copy.");
             return;
         }
+        status.setText("Tap an app to clone it and open the copy. Root is needed.");
 
-        help.setText("1. Create the work profile (once).\n2. Tap an app to copy it there. Tap it again to open the copy.");
-        Button create = new Button(this);
-        create.setText("Create work profile");
-        create.setOnClickListener(v -> createProfile(dpm));
-        root.addView(create);
-
-        Button open = new Button(this);
-        open.setText("Open work copy / check status");
-        open.setOnClickListener(v -> {
-            UserHandle work = workProfile();
-            if (work == null) {
-                toast("No work profile found. Tap Create work profile.");
-            } else if (getSystemService(UserManager.class).isQuietModeEnabled(work)) {
-                toast("Work profile is off. Turning it on...");
-                getSystemService(UserManager.class).requestQuietModeEnabled(false, work);
-            } else if (!openInProfile(getPackageName(), work)) {
-                toast("Work profile exists, but Second Space is not inside it.");
-            }
-        });
-        root.addView(open);
+        Button remove = new Button(this);
+        remove.setText("Delete the copy and its data");
+        remove.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setMessage("Delete all cloned apps and their data?")
+                .setPositiveButton("Delete", (d, w) -> inBackground(this::removeProfile))
+                .setNegativeButton("Cancel", null)
+                .show());
+        root.addView(remove);
 
         PackageManager pm = getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
@@ -79,62 +67,79 @@ public class MainActivity extends Activity {
         ListView list = new ListView(this);
         list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
         list.setOnItemClickListener((p, v, position, id) -> {
-            ApplicationInfo info = apps.get(names.get(position));
-            UserHandle work = workProfile();
-            if (work == null || !openInProfile(info.packageName, work)) sendToProfile(info);
+            String pkg = apps.get(names.get(position)).packageName;
+            inBackground(() -> cloneAndOpen(pkg));
         });
         root.addView(list);
     }
 
-    private UserHandle workProfile() {
-        for (UserHandle user : getSystemService(UserManager.class).getUserProfiles()) {
-            if (!user.equals(Process.myUserHandle())) return user;
-        }
-        return null;
+    private interface Task {
+        void run() throws Exception;
     }
 
-    /** Starts an app in the work profile, for launchers that hide work apps. */
-    private boolean openInProfile(String pkg, UserHandle work) {
-        try {
-            LauncherApps launcherApps = getSystemService(LauncherApps.class);
-            List<LauncherActivityInfo> activities = launcherApps.getActivityList(pkg, work);
-            if (activities.isEmpty()) return false;
-            launcherApps.startMainActivity(activities.get(0).getComponentName(), work, null, null);
-            return true;
-        } catch (RuntimeException e) {
-            toast("Could not open it: " + e.getMessage());
-            return true;
-        }
+    private void inBackground(Task task) {
+        if (busy) return;
+        busy = true;
+        new Thread(() -> {
+            try {
+                task.run();
+            } catch (Exception e) {
+                show("Failed: " + e.getMessage());
+            }
+            runOnUiThread(() -> busy = false);
+        }).start();
     }
 
-    private void createProfile(DevicePolicyManager dpm) {
-        if (!dpm.isProvisioningAllowed(DevicePolicyManager.ACTION_PROVISION_MANAGED_PROFILE)) {
-            toast("This phone won't allow a new work profile. One may already exist.");
+    private void cloneAndOpen(String pkg) throws Exception {
+        show("Checking root...");
+        if (!su("id").contains("uid=0")) throw new IOException("Root was not granted.");
+
+        String user = findProfile();
+        if (user == null) {
+            show("Creating the second space...");
+            String out = su("pm create-user --profileOf 0 --managed 'Second Space'");
+            user = findProfile();
+            if (user == null) throw new IOException("Could not create it: " + out);
+        }
+        su("am start-user " + user);
+
+        show("Cloning...");
+        String out = su("pm install-existing --user " + user + " " + pkg);
+        if (!out.contains("installed for user")) throw new IOException(out);
+
+        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        String component = launch.getComponent().flattenToString();
+        out = su("am start --user " + user + " -n '" + component + "'");
+        if (out.contains("Error") || out.contains("Exception")) throw new IOException(out);
+        show("Opened the copy.");
+    }
+
+    private void removeProfile() throws Exception {
+        String user = findProfile();
+        if (user == null) {
+            show("Nothing to delete, or root was not granted.");
             return;
         }
-        Intent intent = new Intent(DevicePolicyManager.ACTION_PROVISION_MANAGED_PROFILE);
-        intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME,
-                new ComponentName(this, AdminReceiver.class));
-        intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_SKIP_ENCRYPTION, true);
-        startActivityForResult(intent, 1);
+        show(su("pm remove-user " + user));
     }
 
-    /** Hands the app's APK files (base and splits) to our copy in the work profile. */
-    private void sendToProfile(ApplicationInfo info) {
-        int count = 1 + (info.splitSourceDirs == null ? 0 : info.splitSourceDirs.length);
-        ClipData clip = ClipData.newRawUri("apks", ApkProvider.uri(info.packageName, 0));
-        for (int i = 1; i < count; i++) clip.addItem(new ClipData.Item(ApkProvider.uri(info.packageName, i)));
-        Intent intent = new Intent(AdminReceiver.ACTION_CLONE);
-        intent.setClipData(clip);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivity(intent);
-        } catch (ActivityNotFoundException e) {
-            toast("Create the work profile first, and make sure it is turned on.");
+    private String findProfile() throws Exception {
+        Matcher m = Pattern.compile("UserInfo\\{(\\d+):Second Space:").matcher(su("pm list users"));
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String su(String command) throws IOException, InterruptedException {
+        java.lang.Process process = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = process.getInputStream()) {
+            byte[] buffer = new byte[4096];
+            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
         }
+        process.waitFor();
+        return out.toString().trim();
     }
 
-    private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+    private void show(String text) {
+        runOnUiThread(() -> status.setText(text));
     }
 }
