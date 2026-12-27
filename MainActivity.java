@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
         Intent intent = new Intent(DevicePolicyManager.ACTION_PROVISION_MANAGED_PROFILE);
         intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME,
                 new ComponentName(this, AdminReceiver.class));
+                intent.putExtra(DevicePolicyManager.EXTRA_PROVISIONING_SKIP_ENCRYPTION, true);
         startActivityForResult(intent, 1);
     }
 
